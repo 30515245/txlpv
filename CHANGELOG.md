@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - 修复 `offset_pixels=None` 时解包错误
 - 修复 `generate_summary_report` 在 `quality=None` 时崩溃
 - 修复 POI 搜索响应 JSON 解析失败时缺乏调试信息
+- 修复图片标注中 Emoji（🏫📍🗺️🕐✋🔧🎯📐✓）在微软雅黑下渲染为豆腐框的乱码问题
+  - 全部替换为 微软雅黑 / SimHei 字体支持的 Unicode 符号（●→◆▷※◎▦√）
+- 重构 `_draw_info_panel` / 右下状态面板渲染：图标与文本分别用不同字号（图标 20pt/15pt，文本 22pt/15pt/13pt），
+  且图标颜色相对行色提亮 60 个单位，避免在 13pt 字号下退化为噪点
 - 恢复 `highlight_detected_regions` 蒙版效果（误删回归）
 
 ### Added

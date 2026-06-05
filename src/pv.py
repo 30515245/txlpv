@@ -829,7 +829,7 @@ def highlight_detected_regions(image: Image.Image, correction_data: Dict) -> Ima
         
         try:
             font_icon = find_chinese_font(24)
-            overlay_draw.text((rx - 12, ry - 40), "✓", fill=(0, 255, 0, 250), font=font_icon)
+            overlay_draw.text((rx - 12, ry - 40), "√", fill=(0, 255, 0, 250), font=font_icon)
         except (OSError, ValueError):
             pass
         
@@ -1025,20 +1025,20 @@ def _format_correction_summary(correction_data: Optional[Dict], lat: float, lng:
         method = correction_data.get("method", "manual")
         lines.append({
             "text": "已人工校正位置",
-            "icon": "✋",
+            "icon": "●",
             "color": (255, 200, 80, 255),
             "type": "title",
         })
         lines.append({
             "text": f"方法: {method}",
-            "icon": "🔧",
+            "icon": "※",
             "color": (220, 220, 220, 255),
             "type": "metric",
         })
     elif correction_data.get("needs_correction"):
         lines.append({
             "text": "已自动校正位置",
-            "icon": "🎯",
+            "icon": "◎",
             "color": (100, 255, 100, 255),
             "type": "title",
         })
@@ -1059,7 +1059,7 @@ def _format_correction_summary(correction_data: Optional[Dict], lat: float, lng:
             acc = float(correction_data["position_accuracy"])
             lines.append({
                 "text": f"定位精度 ±{acc:.1f} m",
-                "icon": "📐",
+                "icon": "▦",
                 "color": (180, 180, 180, 255),
                 "type": "metric",
             })
@@ -1069,7 +1069,7 @@ def _format_correction_summary(correction_data: Optional[Dict], lat: float, lng:
     if not lines:
         lines.append({
             "text": f"位置 OK ({lat:.5f}, {lng:.5f})",
-            "icon": "✓",
+            "icon": "√",
             "color": (180, 255, 180, 255),
             "type": "metric",
         })
@@ -1077,25 +1077,41 @@ def _format_correction_summary(correction_data: Optional[Dict], lat: float, lng:
 
 
 def _draw_info_panel(draw, x: int, y: int, lines: List[Dict]) -> Tuple[int, int]:
-    """绘制左上角标题面板，返回 (width, height)"""
+    """绘制左上角标题面板，返回 (width, height)
+
+    渲染策略：每行拆为「图标 + 文本」两次绘制，使图标用稍大字号更醒目；
+    图标颜色继承行的 color 并提亮，避免缩到 13pt 后像噪点。
+    """
     if not lines:
         return 0, 0
     try:
         font_title  = find_chinese_font(22)
         font_body   = find_chinese_font(15)
         font_metric = find_chinese_font(13)
+        font_icon_lg = find_chinese_font(20)  # 标题行图标
+        font_icon_md = find_chinese_font(15)  # 正文/指标行图标（比正文略大）
     except (OSError, ValueError):
         return 0, 0
 
     tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     widths, heights = [], []
+    icon_widths = []
     for item in lines:
-        font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+        line_type = item.get("type", "")
+        font = {"title": font_title, "metric": font_metric}.get(line_type, font_body)
+        icon_font = font_icon_lg if line_type == "title" else font_icon_md
         text = item.get("text", "")
         prefix = item.get("icon", "")
+        # 测量图标宽度
+        if prefix:
+            ibb = tmp.textbbox((0, 0), prefix, font=icon_font)
+            iw = ibb[2] - ibb[0]
+        else:
+            iw = 0
+        icon_widths.append(iw)
         full = f"{prefix} {text}" if prefix else text
-        bb = tmp.textbbox((0, 0), full, font=font)
-        widths.append(bb[2] - bb[0])
+        bb = tmp.textbbox((0, 0), text, font=font)
+        widths.append(iw + 6 + (bb[2] - bb[0]))
         heights.append(bb[3] - bb[1])
     pad = 12
     panel_w = max(widths) + pad * 2
@@ -1106,14 +1122,23 @@ def _draw_info_panel(draw, x: int, y: int, lines: List[Dict]) -> Tuple[int, int]
         radius=8, fill=(0, 0, 0, 200), outline=(255, 255, 255, 180), width=1,
     )
     cur_y = y + pad
-    for item, h_text in zip(lines, heights):
-        font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+    for item, h_text, iw in zip(lines, heights, icon_widths):
+        line_type = item.get("type", "")
+        font = {"title": font_title, "metric": font_metric}.get(line_type, font_body)
+        icon_font = font_icon_lg if line_type == "title" else font_icon_md
         text = item.get("text", "")
         prefix = item.get("icon", "")
-        full = f"{prefix} {text}" if prefix else text
-        bb = tmp.textbbox((0, 0), full, font=font)
-        tw = bb[2] - bb[0]
-        draw.text((x + pad, cur_y), full, fill=item.get("color", (255, 255, 255, 255)), font=font)
+        color = item.get("color", (255, 255, 255, 255))
+        # 图标略提亮（白化）以增强对比
+        icon_color = tuple(min(255, c + 60) for c in color[:3])
+        if len(color) > 3:
+            icon_color = icon_color + (color[3],)
+        cur_x = x + pad
+        if prefix:
+            draw.text((cur_x, cur_y - 2), prefix, fill=icon_color, font=icon_font)
+            ibb = tmp.textbbox((0, 0), prefix, font=icon_font)
+            cur_x += ibb[2] - ibb[0] + 6
+        draw.text((cur_x, cur_y), text, fill=color, font=font)
         cur_y += h_text + 6
     return panel_w, panel_h
 
@@ -1274,12 +1299,12 @@ def add_label_with_position(image: Image.Image, company: str, lat: float, lng: f
 
     # 准备信息面板
     title_lines: List[Dict] = [
-        {"text": company, "icon": "🏫", "color": (255, 255, 0, 255), "type": "title"},
-        {"text": f"({lat:.5f}, {lng:.5f})", "icon": "📍",
+        {"text": company, "icon": "●", "color": (255, 255, 0, 255), "type": "title"},
+        {"text": f"({lat:.5f}, {lng:.5f})", "icon": "→",
          "color": (220, 220, 220, 255), "type": "metric"},
         {"text": f"{src_name} 卫星瓦片 · 缩放 Z{ZOOM_OUTPUT} · 网格 {GRID_OUTPUT}x{GRID_OUTPUT}",
-         "icon": "🗺️", "color": (100, 200, 255, 255), "type": "metric"},
-        {"text": f"抓取 {capture_time}", "icon": "🕐",
+         "icon": "◆", "color": (100, 200, 255, 255), "type": "metric"},
+        {"text": f"抓取 {capture_time}", "icon": "▷",
          "color": (180, 180, 180, 255), "type": "metric"},
     ]
 
@@ -1349,19 +1374,30 @@ def add_label_with_position(image: Image.Image, company: str, lat: float, lng: f
             font_title  = find_chinese_font(22)
             font_body   = find_chinese_font(15)
             font_metric = find_chinese_font(13)
+            font_icon_lg = find_chinese_font(20)
+            font_icon_md = find_chinese_font(15)
         except (OSError, ValueError):
             font_title = font_body = font_metric = ImageFont.load_default()
+            font_icon_lg = font_icon_md = font_title
 
         tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
         widths = []
         heights = []
+        icon_widths = []
         for item in status_lines:
-            font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+            line_type = item.get("type", "")
+            font = {"title": font_title, "metric": font_metric}.get(line_type, font_body)
+            icon_font = font_icon_lg if line_type == "title" else font_icon_md
             text = item.get("text", "")
             prefix = item.get("icon", "")
-            full = f"{prefix} {text}" if prefix else text
-            bb = tmp.textbbox((0, 0), full, font=font)
-            widths.append(bb[2] - bb[0])
+            if prefix:
+                ibb = tmp.textbbox((0, 0), prefix, font=icon_font)
+                iw = ibb[2] - ibb[0]
+            else:
+                iw = 0
+            icon_widths.append(iw)
+            bb = tmp.textbbox((0, 0), text, font=font)
+            widths.append(iw + 6 + (bb[2] - bb[0]))
             heights.append(bb[3] - bb[1])
         text_w = max(widths) if widths else 0
         pad = 12
@@ -1380,15 +1416,28 @@ def add_label_with_position(image: Image.Image, company: str, lat: float, lng: f
             radius=8, fill=(0, 0, 0, 200), outline=(255, 255, 255, 180), width=1,
         )
         cur_y = panel_top + 8
-        for item, h_text in zip(status_lines, heights):
-            font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+        for item, h_text, iw in zip(status_lines, heights, icon_widths):
+            line_type = item.get("type", "")
+            font = {"title": font_title, "metric": font_metric}.get(line_type, font_body)
+            icon_font = font_icon_lg if line_type == "title" else font_icon_md
             text = item.get("text", "")
             prefix = item.get("icon", "")
-            full = f"{prefix} {text}" if prefix else text
-            bb = tmp.textbbox((0, 0), full, font=font)
-            tw = bb[2] - bb[0]
-            overlay_draw.text((panel_right - pad - tw, cur_y), full,
-                              fill=item.get("color", (255, 255, 255, 255)), font=font)
+            color = item.get("color", (255, 255, 255, 255))
+            icon_color = tuple(min(255, c + 60) for c in color[:3])
+            if len(color) > 3:
+                icon_color = icon_color + (color[3],)
+            # 右对齐布局：先算整行总宽，再右移图标和文字
+            ibb = tmp.textbbox((0, 0), prefix, font=icon_font) if prefix else None
+            iw_actual = (ibb[2] - ibb[0]) if ibb else 0
+            bb = tmp.textbbox((0, 0), text, font=font)
+            tw_actual = bb[2] - bb[0]
+            total_w = iw_actual + 6 + tw_actual
+            right_x = panel_right - pad
+            text_x = right_x - tw_actual
+            if prefix:
+                icon_x = right_x - tw_actual - 6 - iw_actual
+                overlay_draw.text((icon_x, cur_y - 2), prefix, fill=icon_color, font=icon_font)
+            overlay_draw.text((text_x, cur_y), text, fill=color, font=font)
             cur_y += h_text + 4
 
     # 6) 中心标记
