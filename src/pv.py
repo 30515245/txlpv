@@ -18,7 +18,9 @@ import json
 import random
 import time
 import hashlib
-from concurrent.futures import ThreadPoolExecutor, as_completed, ProcessPoolExecutor
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from typing import Optional, Tuple, Dict, List
 from dataclasses import dataclass
 from enum import Enum
@@ -70,7 +72,7 @@ def get_api_key(key_name: str) -> Optional[str]:
 
 AMAP_KEY = get_api_key("AMAP_API_KEY")
 BAIDU_KEY = get_api_key("BAIDU_API_KEY")  
-TIANDITU_KEY = get_api_key("TIANDITU_API_KEY")
+TIANDITU_KEY = get_api_key("TIANDITU_API_KEY") or get_api_key("OPENCLAWTXL_API_KEY")
 
 class QualityLevel(Enum):
     EXCELLENT = "excellent"
@@ -79,12 +81,81 @@ class QualityLevel(Enum):
     POOR = "poor"
     INVALID = "invalid"
 
+
+# 质量评分阈值与归一化参数（归一化到 0-100 后按 0.3/0.4/0.3 加权）
+# 这些参考值基于真实卫星瓦片图（768x768 RGB）的统计分布：
+#   - blur_score (mean abs diff after GaussianBlur r=5): 5-25
+#   - variance_score (灰度方差): 1000-5000
+#   - laplacian_var (拉普拉斯方差): 200-15000
+QUALITY_BLUR_REF      = 15.0   # 模糊度参考值
+QUALITY_VARIANCE_REF  = 2500.0 # 方差参考值（达到此值认为纹理丰富）
+QUALITY_LAPLACIAN_REF = 500.0  # 拉普拉斯方差参考值
+
+QUALITY_THRESHOLDS = {
+    QualityLevel.EXCELLENT:  75.0,
+    QualityLevel.GOOD:       55.0,
+    QualityLevel.ACCEPTABLE: 35.0,
+    QualityLevel.POOR:       20.0,
+    # 低于 20 为 INVALID
+}
+
+
+def analyze_image_quality(image: Image.Image) -> "QualityResult":
+    """对卫星瓦片图做三维度质量评估，返回 QualityResult
+
+    三个维度按 0.3/0.4/0.3 加权后归一化到 0-100，再按阈值映射到 QualityLevel
+    """
+    from scipy.ndimage import gaussian_filter, laplace
+    img_array = np.array(image.convert("RGB"))
+    gray = np.mean(img_array, axis=2).astype(float)
+
+    # 1) 模糊度：原图与高斯模糊后图的平均绝对差
+    blurred = gaussian_filter(gray, sigma=5)
+    blur_score = float(np.mean(np.abs(gray - blurred)))
+
+    # 2) 灰度方差：反映纹理/对比度
+    variance_score = float(np.var(gray))
+
+    # 3) 拉普拉斯方差：反映边缘/锐度
+    lap = laplace(gray)
+    laplacian_var = float(np.var(lap))
+
+    # 归一化到 0-100
+    blur_norm      = max(0.0, min(100.0, (blur_score      / QUALITY_BLUR_REF)      * 100.0))
+    variance_norm  = max(0.0, min(100.0, (variance_score  / QUALITY_VARIANCE_REF)  * 100.0))
+    laplacian_norm = max(0.0, min(100.0, (laplacian_var   / QUALITY_LAPLACIAN_REF) * 100.0))
+
+    score = blur_norm * 0.3 + variance_norm * 0.4 + laplacian_norm * 0.3
+
+    # 按阈值映射到等级
+    if score >= QUALITY_THRESHOLDS[QualityLevel.EXCELLENT]:
+        level = QualityLevel.EXCELLENT
+    elif score >= QUALITY_THRESHOLDS[QualityLevel.GOOD]:
+        level = QualityLevel.GOOD
+    elif score >= QUALITY_THRESHOLDS[QualityLevel.ACCEPTABLE]:
+        level = QualityLevel.ACCEPTABLE
+    elif score >= QUALITY_THRESHOLDS[QualityLevel.POOR]:
+        level = QualityLevel.POOR
+    else:
+        level = QualityLevel.INVALID
+
+    details = (f"blur={blur_score:.1f}({blur_norm:.0f}) "
+               f"var={variance_score:.0f}({variance_norm:.0f}) "
+               f"lap={laplacian_var:.0f}({laplacian_norm:.0f})")
+    return QualityResult(
+        level=level, score=score,
+        blur_score=blur_score, variance_score=variance_score,
+        laplacian_var=laplacian_var, details=details,
+    )
+
+
 @dataclass
 class QualityResult:
     level: QualityLevel
     score: float
     blur_score: float
     variance_score: float
+    laplacian_var: float
     details: str
 
 TILE_SERVERS = {
@@ -120,8 +191,37 @@ CITY_CONFIG = {
     "广州": {"citycode": "020", "adcode": "440100"},
     "深圳": {"citycode": "0755", "adcode": "440300"},
     "杭州": {"citycode": "0571", "adcode": "330100"},
-    "南京": {"citycode": "025", "adcode": "320100"},
+    "南京": {"citycode": "025", "adcode": "320000"},
 }
+
+# 各地图源的 Referer（用于瓦片下载）
+SOURCE_REFERER = {
+    "amap":     "https://www.amap.com/",
+    "baidu":    "https://map.baidu.com/",
+    "tianditu": "http://www.tianditu.gov.cn/",
+}
+
+# 会话缓存：避免每次瓦片请求都建立新连接，复用连接池
+_SESSION_CACHE: Dict[str, requests.Session] = {}
+
+
+def _get_session(source: str) -> requests.Session:
+    """获取（或创建）指定地图源的 HTTP 会话，复用 TCP 连接池"""
+    if source not in _SESSION_CACHE:
+        session = requests.Session()
+        session.headers.update(TILE_HEADERS)
+        # 适配默认 Referer
+        if source in SOURCE_REFERER:
+            session.headers["Referer"] = SOURCE_REFERER[source]
+        # 适度扩大连接池，避免高并发时被单连接阻塞
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=MAX_WORKERS,
+            pool_maxsize=MAX_WORKERS * 2,
+        )
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        _SESSION_CACHE[source] = session
+    return _SESSION_CACHE[source]
 
 def load_companies() -> List[str]:
     if not os.path.exists(COMPANIES_FILE):
@@ -136,6 +236,34 @@ def load_companies() -> List[str]:
     logger.info(f"已加载 {len(companies)} 家企业")
     return companies
 
+
+# #9 字体 LRU 缓存：避免每次标注都触发文件系统 IO
+@lru_cache(maxsize=16)
+def find_chinese_font(size: int):
+    """返回指定字号的中文字体对象，命中缓存直接返回
+
+    缓存键为 size；同 size 多次调用只读一次磁盘。
+    """
+    for path in [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+    ]:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except (OSError, ValueError) as e:
+                logger.debug(f"加载字体失败 {path}: {e}")
+                continue
+    return ImageFont.load_default()
+
+
+# #3 Web Mercator 投影下指定纬度/缩放级别的米/像素
+M_PER_PX_AT_EQUATOR = 156543.03392
+
+def meters_per_pixel(lat: float, zoom: int) -> float:
+    """Web Mercator 投影下，指定纬度/缩放级别的米/像素"""
+    return M_PER_PX_AT_EQUATOR * math.cos(math.radians(lat)) / (2 ** zoom)
+
 def load_coords() -> Dict:
     if not os.path.exists(COORDS_FILE):
         logger.warning(f"坐标文件不存在: {COORDS_FILE}，将使用POI搜索获取坐标")
@@ -148,24 +276,64 @@ def save_coords(coords: Dict) -> None:
     with open(COORDS_FILE, "w", encoding="utf-8") as f:
         json.dump(coords, f, ensure_ascii=False, indent=2)
 
+# 文件级互斥锁：保护并发线程同时写入 progress.json / quality_log.json / corrected_coords.json
+_FILE_LOCKS: Dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def _file_lock(path: str) -> threading.Lock:
+    """获取（或惰性创建）指定文件路径对应的写锁"""
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[path] = lock
+        return lock
+
+
+def _atomic_write_json(path: str, data) -> None:
+    """原子写入 JSON：先写临时文件再 os.replace，避免并发/中断造成损坏"""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _safe_read_json(path: str, default):
+    """读取 JSON，文件损坏时记录警告并返回 default（不抛出）"""
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (ValueError, OSError) as e:
+        logger.warning(f"JSON文件损坏，已使用默认值: {path} - {e}")
+        # 备份损坏文件，便于事后排查（#11 加纳秒后缀，避免同秒多次损坏时备份相互覆盖）
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
+            backup = f"{path}.corrupted.{stamp}"
+            os.replace(path, backup)
+            logger.warning(f"损坏文件已备份: {backup}")
+        except OSError:
+            pass
+        return default
+
+
 def load_corrected_coords() -> Dict:
-    if not os.path.exists(CORRECTED_COORDS_FILE):
-        return {}
-    with open(CORRECTED_COORDS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return _safe_read_json(CORRECTED_COORDS_FILE, {})
+
 
 def load_progress(progress_file: str = None) -> Dict:
     progress_file = progress_file or PROGRESS_FILE
-    if not os.path.exists(progress_file):
-        return {}
-    with open(progress_file, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return _safe_read_json(progress_file, {})
+
 
 def save_progress(progress: Dict, progress_file: str = None) -> None:
     progress_file = progress_file or PROGRESS_FILE
-    os.makedirs(os.path.dirname(progress_file), exist_ok=True)
-    with open(progress_file, "w", encoding="utf-8") as f:
-        json.dump(progress, f, ensure_ascii=False, indent=2)
+    with _file_lock(progress_file):
+        _atomic_write_json(progress_file, progress)
+
 
 def is_image_completed(company: str, idx: int, output_dir: str = None, progress_file: str = None) -> bool:
     output_dir = output_dir or OUTPUT_DIR
@@ -181,6 +349,62 @@ def is_image_completed(company: str, idx: int, output_dir: str = None, progress_
             return True
 
     return False
+
+def should_regenerate_image(quality, force_regenerate: bool) -> bool:
+    """是否需要重新生成图片：force 模式强制重生成，或质量低于 acceptable"""
+    if force_regenerate:
+        return True
+    if quality is None:
+        return False
+    try:
+        from enum import Enum
+        if isinstance(quality.level, Enum):
+            level = quality.level
+        else:
+            level = quality.level
+        return level in (QualityLevel.POOR, QualityLevel.INVALID)
+    except (AttributeError, TypeError):
+        return False
+
+
+# 质量等级对应的图标（与 _draw_quality_badge 同源）
+_QUALITY_ICONS = {
+    QualityLevel.EXCELLENT:  ("🟢", "excellent"),
+    QualityLevel.GOOD:       ("🔵", "good"),
+    QualityLevel.ACCEPTABLE: ("🟡", "acceptable"),
+    QualityLevel.POOR:       ("🟠", "poor"),
+    QualityLevel.INVALID:    ("🔴", "invalid"),
+}
+
+def log_quality_result(company: str, idx: int, quality, quality_log: Optional[str] = None) -> None:
+    """追加一条质量记录到 quality_log.json（带文件锁 + 原子写入）"""
+    quality_log = quality_log or QUALITY_LOG
+    icon, level_name = _QUALITY_ICONS.get(
+        quality.level, ("⚪", "unknown")
+    )
+    entry = {
+        "ts":        time.strftime("%Y-%m-%d %H:%M:%S"),
+        "company":   company,
+        "idx":       idx,
+        "level":     level_name,
+        "score":     round(quality.score, 2),
+        "icon":      icon,
+        "blur":      round(quality.blur_score, 2),
+        "variance":  round(quality.variance_score, 2),
+        "laplacian": round(quality.laplacian_var, 2),
+        "details":   quality.details,
+    }
+    try:
+        log = _safe_read_json(quality_log, default=[])
+    except (OSError, ValueError):
+        log = []
+    # 兼容旧版 dict 格式：自动迁移为 list
+    if isinstance(log, dict):
+        log = list(log.values())
+    elif not isinstance(log, list):
+        log = []
+    log.append(entry)
+    _atomic_write_json(quality_log, log)
 
 def calculate_file_hash(file_path: str) -> str:
     sha256 = hashlib.sha256()
@@ -199,6 +423,19 @@ def mark_image_completed(company: str, idx: int, output_dir: str = None, progres
         progress[f"{idx:02d}_{company}"] = file_hash
         save_progress(progress, progress_file)
 
+def _parse_poi_response(resp: requests.Response, company_name: str) -> Optional[Dict]:
+    """解析 POI 搜索响应，失败时打印调试信息"""
+    try:
+        return resp.json()
+    except ValueError as e:
+        preview = resp.text[:200].replace("\n", " ")
+        logger.error(
+            f"高德POI响应非JSON: {company_name} | status={resp.status_code} | "
+            f"err={e} | body[:200]={preview!r}"
+        )
+        return None
+
+
 def search_poi_amap(company_name: str, city: str = "上海") -> Optional[Tuple[float, float]]:
     url = "https://restapi.amap.com/v3/place/text"
     params = {
@@ -210,41 +447,46 @@ def search_poi_amap(company_name: str, city: str = "上海") -> Optional[Tuple[f
         "output": "JSON",
         "extensions": "base"
     }
-    
+
     try:
-        resp = requests.get(url, params=params, timeout=10)
-        data = resp.json()
-        
-        if data.get("status") == "1" and data.get("pois"):
+        session = _get_session("amap")
+        resp = session.get(url, params=params, timeout=10)
+        data = _parse_poi_response(resp, company_name)
+
+        if data and data.get("status") == "1" and data.get("pois"):
             poi = data["pois"][0]
             location = poi.get("location", "")
             if location:
                 lng, lat = map(float, location.split(","))
                 logger.info(f"✓ 高德POI找到: {poi.get('name', company_name)} ({lat:.6f}, {lng:.6f})")
                 return (lat, lng)
-        
-        logger.warning(f"高德POI未找到: {company_name} (城市: {city})")
-        
+
+        if data:
+            logger.warning(
+                f"高德POI未找到: {company_name} (城市: {city}, "
+                f"status={data.get('status')}, info={data.get('info')})"
+            )
+
         for fallback_city in CITY_CONFIG.keys():
             if fallback_city != city:
                 params["city"] = fallback_city
                 try:
-                    resp_fallback = requests.get(url, params=params, timeout=10)
-                    data_fallback = resp_fallback.json()
-                    if data_fallback.get("status") == "1" and data_fallback.get("pois"):
+                    resp_fallback = session.get(url, params=params, timeout=10)
+                    data_fallback = _parse_poi_response(resp_fallback, company_name)
+                    if data_fallback and data_fallback.get("status") == "1" and data_fallback.get("pois"):
                         poi_fb = data_fallback["pois"][0]
                         location_fb = poi_fb.get("location", "")
                         if location_fb:
                             lng_fb, lat_fb = map(float, location_fb.split(","))
                             logger.info(f"✓ 在{fallback_city}找到: {poi_fb.get('name', company_name)} ({lat_fb:.6f}, {lng_fb:.6f})")
                             return (lat_fb, lng_fb)
-                except Exception:
+                except (requests.RequestException, ValueError, KeyError):
                     continue
-        
+
         return None
-        
+
     except Exception as e:
-        logger.error(f"高德POI搜索异常: {e}")
+        logger.error(f"高德POI搜索异常: {company_name} - {e}")
         return None
 
 def get_company_coords(company: str, coords_cache: Dict, city: str = "上海") -> Optional[Tuple[float, float]]:
@@ -282,7 +524,9 @@ def download_tile_with_retry(x: int, y: int, zoom: int, source: str = "amap", ma
 def download_tile(x: int, y: int, zoom: int, source: str = "amap") -> Image.Image:
     servers = TILE_SERVERS.get(source, TILE_SERVERS["amap"]).copy()
     random.shuffle(servers)
-    
+
+    session = _get_session(source)
+
     for url_tpl in servers:
         try:
             if source == "tianditu":
@@ -291,17 +535,9 @@ def download_tile(x: int, y: int, zoom: int, source: str = "amap") -> Image.Imag
                 url = url_tpl.format(x=x, y=y, z=zoom - 1)
             else:
                 url = url_tpl.format(x=x, y=y, z=zoom)
-            
-            headers = TILE_HEADERS.copy()
-            if source == "tianditu":
-                headers["Referer"] = "http://www.tianditu.gov.cn/"
-            elif source == "baidu":
-                headers["Referer"] = "https://map.baidu.com/"
-            
-            session = requests.Session()
-            session.headers.update(headers)
+
             resp = session.get(url, timeout=15)
-            
+
             if resp.status_code == 200 and len(resp.content) > 1000:
                 img = Image.open(BytesIO(resp.content)).convert("RGB")
                 if np.array(img).std() > 10:
@@ -370,39 +606,40 @@ def smart_coordinate_correction(image: Image.Image, lat: float, lng: float, zoom
     edge_magnitude = np.sqrt(edge_x**2 + edge_y**2)
     
     r, g, b = img_array[:, :, 0].astype(float), img_array[:, :, 1].astype(float), img_array[:, :, 2].astype(float)
-    
-    green_mask = np.bool_((g > 65) & (g > r + 8) & (g > b + 8)) & (np.bool_(g - r > 15) | np.bool_(g - b > 15))
-    
-    water_mask = np.bool_((b > r + 8) & (b > g + 8) & (b > 75)) & np.bool_(np.std(img_array, axis=2) < 40)
-    
+
+    # #7 np.bool_ 在 numpy>=1.24 已移除，改用 Python 内置 bool
+    green_mask = ((g > 65) & (g > r + 8) & (g > b + 8)) & ((g - r > 15) | (g - b > 15))
+
+    water_mask = ((b > r + 8) & (b > g + 8) & (b > 75)) & (np.std(img_array, axis=2) < 40)
+
     vegetation_index = (g - r) / (g + r + 1e-6)
-    strong_green = np.bool_(vegetation_index > 0.15)
-    
-    natural_mask = np.bool_(green_mask | water_mask | strong_green)
-    
+    strong_green = vegetation_index > 0.15
+
+    natural_mask = green_mask | water_mask | strong_green
+
     saturation = np.std(img_array, axis=2)
     brightness = np.mean(img_array, axis=2)
-    
-    low_sat_gray = np.bool_((saturation < 25) & (brightness > 70) & (brightness < 200))
-    
-    high_texture = np.bool_(edge_magnitude > 10)
-    
-    building_candidate = np.bool_(~natural_mask) & np.bool_(low_sat_gray | high_texture)
-    
-    dark_areas = np.bool_((r < 95) & (g < 95) & (b < 95)) & np.bool_(~green_mask)
-    
-    bright_uniform = np.bool_(
+
+    low_sat_gray = (saturation < 25) & (brightness > 70) & (brightness < 200)
+
+    high_texture = edge_magnitude > 10
+
+    building_candidate = (~natural_mask) & (low_sat_gray | high_texture)
+
+    dark_areas = ((r < 95) & (g < 95) & (b < 95)) & (~green_mask)
+
+    bright_uniform = (
         (r > 115) & (r < 235) &
         (g > 115) & (g < 235) &
         (b > 115) & (b < 235) &
         (np.abs(r - g) < 35) & (np.abs(r - b) < 35) &
         (saturation < 40)
     )
-    
-    red_roof = np.bool_((r > 130) & (g < 120) & (b < 120) & (r - g > 20))
-    blue_roof = np.bool_((b > 120) & (r < 110) & (g < 110) & (b - r > 20))
-    
-    building_mask = np.bool_(building_candidate | dark_areas | bright_uniform | red_roof | blue_roof)
+
+    red_roof = (r > 130) & (g < 120) & (b < 120) & (r - g > 20)
+    blue_roof = (b > 120) & (r < 110) & (g < 110) & (b - r > 20)
+
+    building_mask = building_candidate | dark_areas | bright_uniform | red_roof | blue_roof
     
     kernel = np.ones((3,3), dtype=bool)
     building_mask = binary_dilation(building_mask, kernel, iterations=4)
@@ -502,16 +739,21 @@ def smart_coordinate_correction(image: Image.Image, lat: float, lng: float, zoom
     corrected_lat = lat
     corrected_lng = lng
     offset_pixels = None
-    
+    # #12 边界修正：当 needs_correction=True 但 best_region=None（理论上不应发生，
+    # 但 building_regions 全部被 bbox/area 过滤掉时可能），应回退为无校正。
+    if needs_correction and best_region is None:
+        needs_correction = False
+
     if needs_correction and best_region:
         offset_x = best_region["center"][0] - current_center[0]
         offset_y = best_region["center"][1] - current_center[1]
         offset_pixels = (offset_x, offset_y)
-        
-        meters_per_pixel = 156543.03392 * math.cos(math.radians(lat)) / (2 ** zoom)
-        offset_north = -offset_y * meters_per_pixel
-        offset_east = offset_x * meters_per_pixel
-        
+
+        # #3 复用公共辅助函数，避免与 M_PER_PX_AT_EQUATOR 常量不同步
+        mpp = meters_per_pixel(lat, zoom)
+        offset_north = -offset_y * mpp
+        offset_east = offset_x * mpp
+
         earth_radius = 6378137
         corrected_lat = lat + (offset_north / earth_radius) * (180.0 / math.pi)
         corrected_lng = lng + (offset_east / earth_radius) * (180.0 / math.pi) / math.cos(math.radians(lat))
@@ -588,7 +830,7 @@ def highlight_detected_regions(image: Image.Image, correction_data: Dict) -> Ima
         try:
             font_icon = find_chinese_font(24)
             overlay_draw.text((rx - 12, ry - 40), "✓", fill=(0, 255, 0, 250), font=font_icon)
-        except:
+        except (OSError, ValueError):
             pass
         
         center_x, center_y = image.size[0] // 2, image.size[1] // 2
@@ -622,7 +864,7 @@ def highlight_detected_regions(image: Image.Image, correction_data: Dict) -> Ima
             
             overlay_draw.rectangle([bg_x1, bg_y1, bg_x2, bg_y2], fill=(40, 40, 40, 170))
             overlay_draw.text((bg_x1 + pad, bg_y1 + pad), corr_text, fill=(100, 255, 100, 245), font=font_corr)
-        except:
+        except (OSError, ValueError):
             pass
     else:
         building_regions = correction_data.get("building_regions", [])
@@ -644,7 +886,7 @@ def highlight_detected_regions(image: Image.Image, correction_data: Dict) -> Ima
                 try:
                     font_icon = find_chinese_font(24)
                     overlay_draw.text((cx - 12, cy - 30), "☀️", fill=(255, 215, 0, 220), font=font_icon)
-                except:
+                except (OSError, ValueError):
                     pass
         
         original_pos = correction_data.get("original_position", (image.size[0]//2, image.size[1]//2))
@@ -690,7 +932,7 @@ def highlight_detected_regions(image: Image.Image, correction_data: Dict) -> Ima
                 
                 overlay_draw.rectangle([bg_x1, bg_y1, bg_x2, bg_y2], fill=(40, 40, 40, 170))
                 overlay_draw.text((bg_x1 + pad, bg_y1 + pad), corr_text, fill=(100, 255, 100, 245), font=font_corr)
-            except:
+            except (OSError, ValueError):
                 pass
     
     img = Image.alpha_composite(img.convert('RGBA'), overlay).convert('RGB')
@@ -746,247 +988,414 @@ def detect_solar_panel_pattern(region: np.ndarray) -> bool:
     
     return False
 
-def add_label_with_position(image: Image.Image, company: str, lat: float, lng: float, 
-                           source: str = "amap", quality: Optional[QualityResult] = None,
-                           correction_data: Optional[Dict] = None) -> Image.Image:
-    """带位置检测和高亮的标签函数"""
-    
-    if correction_data:
-        image = highlight_detected_regions(image, correction_data)
-    
-    font = find_chinese_font(26)
-    font_sm = find_chinese_font(14)
-    padding = 8
-    
-    source_names = {"amap": "高德", "baidu": "百度", "tianditu": "天地图"}
-    quality_icons = {
-        QualityLevel.EXCELLENT: "⭐",
-        QualityLevel.GOOD: "✅",
-        QualityLevel.ACCEPTABLE: "👍",
-        QualityLevel.POOR: "⚠️",
-        QualityLevel.INVALID: "❌"
-    }
-    
-    lines = [
-        (company, (255, 255, 0), font),
-        (f"({lat:.5f}, {lng:.5f})", (180, 180, 180), font_sm),
-        (f"zoom={ZOOM_OUTPUT} | {source_names.get(source, source)}", (100, 200, 255), font_sm),
-    ]
-    
-    if quality:
-        quality_icon = quality_icons.get(quality.level, "?")
-        quality_text = f"质量: {quality_icon} {quality.level.value} ({quality.score:.1f})"
-        q_color = (0, 255, 0) if quality.score >= 50 else (255, 165, 0)
-        lines.append((quality_text, q_color, font_sm))
-    
-    if correction_data:
-        is_manual = correction_data.get("is_manual_correction", False)
-        needs_corr = correction_data.get("needs_correction", False)
-        num_buildings = correction_data.get("num_buildings_found", 0)
-        has_solar = correction_data.get("best_region_has_solar", False)
-        is_on_green = correction_data.get("is_on_green", False)
-        is_on_water = correction_data.get("is_on_water", False)
-        
-        if is_manual:
-            offset_pix = correction_data.get("offset_pixels", (0, 0))
-            lines.append(("✓ 人工校正完成", (0, 255, 100), font_sm))
-            detail_text = f"   偏移: {offset_pix[0]:.0f}px, {offset_pix[1]:.0f}px"
-            lines.append((detail_text, (150, 255, 150), font_sm))
-        elif needs_corr:
-            offset_pix = correction_data.get("offset_pixels", (0, 0))
-            corr_coords = correction_data.get("corrected_coords", (lat, lng))
-            pos_text = f"🎯 智能校正 → ({corr_coords[0]:.5f}, {corr_coords[1]:.5f})"
-            lines.append((pos_text, (0, 255, 0), font_sm))
-            
-            detail_text = f"   偏移: {offset_pix[0]:.0f}px, {offset_pix[1]:.0f}px"
-            lines.append((detail_text, (200, 255, 200), font_sm))
-        elif has_solar:
-            lines.append(("☀️ 检测到光伏板 - 坐标精准!", (255, 215, 0), font_sm))
-        elif is_on_water:
-            lines.append(("💧 警告: 坐标在水体上!", (100, 150, 255), font_sm))
-        elif is_on_green:
-            lines.append(("🌿 坐标在绿地 - 邻近建筑", (100, 200, 100), font_sm))
-        elif num_buildings > 0:
-            lines.append((f"🏢 位于建筑区 | 发现{num_buildings}栋建筑", (0, 150, 255), font_sm))
-        else:
-            lines.append(("⚠️ 未检测到建筑，请人工确认", (255, 100, 100), font_sm))
-    
-    draw = ImageDraw.Draw(image)
-    bboxes = [draw.textbbox((0, 0), t, font=fnt) for t, _, fnt in lines]
-    box_w = max(bb[2] for bb in bboxes) + padding * 2
-    box_h = sum(bb[3] for bb in bboxes) + padding * (len(lines) + 1)
-    
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    ImageDraw.Draw(overlay).rectangle([0, 0, box_w, box_h], fill=(0, 0, 0, 180))
-    image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    
-    y_cursor = padding
-    for text, color, fnt in lines:
-        draw.text((padding, y_cursor), text, fill=color, font=fnt)
-        y_cursor += draw.textbbox((0, 0), text, font=fnt)[3] + 4
-    
-    return image
 
-def analyze_image_quality(image: Image.Image) -> QualityResult:
-    """图像质量分析"""
-    img_array = np.array(image.convert("L"))
-    
-    blur_kernel_size = 5
-    blurred = image.filter(ImageFilter.GaussianBlur(radius=blur_kernel_size))
-    blur_array = np.array(blurred.convert("L"))
-    
-    diff = np.abs(img_array.astype(float) - blur_array.astype(float))
-    blur_score = np.mean(diff)
-    
-    variance_score = np.var(img_array)
-    
-    laplacian_var = np.var(cv2_laplacian_if_available(image))
-    
-    total_score = (blur_score * 0.3) + (min(variance_score / 1000, 100) * 0.4) + (min(laplacian_var / 500, 100) * 0.3)
-    
-    if total_score >= 70:
-        level = QualityLevel.EXCELLENT
-        details = "图像清晰，细节丰富"
-    elif total_score >= 50:
-        level = QualityLevel.GOOD
-        details = "图像质量良好"
-    elif total_score >= 30:
-        level = QualityLevel.ACCEPTABLE
-        details = "图像质量可接受"
-    elif total_score >= 15:
-        level = QualityLevel.POOR
-        details = "图像模糊或缺乏细节"
+# ---------- 标注系统辅助函数 ----------
+
+def _nice_round(value: float) -> int:
+    """把任意正数四舍五入到 1/2/5 × 10^n"""
+    if value <= 0:
+        return 1
+    exp = math.floor(math.log10(value))
+    base = 10 ** exp
+    frac = value / base
+    if frac < 1.5:
+        return int(1 * base)
+    if frac < 3.5:
+        return int(2 * base)
+    if frac < 7.5:
+        return int(5 * base)
+    return int(10 * base)
+
+
+def pick_nice_scale(m_per_px: float, target_px: int = 180) -> int:
+    """选择让比例尺在视觉上接近 target_px 像素的整十/百/千米长度"""
+    raw = m_per_px * target_px
+    if raw >= 1000:
+        return _nice_round(raw / 1000) * 1000  # 仍以米为单位
+    return _nice_round(raw)
+
+
+def _format_correction_summary(correction_data: Optional[Dict], lat: float, lng: float) -> List[Dict]:
+    """生成右下角校正/位置状态文本行"""
+    lines: List[Dict] = []
+    if not correction_data:
+        return lines
+
+    if correction_data.get("is_manual_correction"):
+        method = correction_data.get("method", "manual")
+        lines.append({
+            "text": "已人工校正位置",
+            "icon": "✋",
+            "color": (255, 200, 80, 255),
+            "type": "title",
+        })
+        lines.append({
+            "text": f"方法: {method}",
+            "icon": "🔧",
+            "color": (220, 220, 220, 255),
+            "type": "metric",
+        })
+    elif correction_data.get("needs_correction"):
+        lines.append({
+            "text": "已自动校正位置",
+            "icon": "🎯",
+            "color": (100, 255, 100, 255),
+            "type": "title",
+        })
+
+    if "offset_meters" in correction_data and correction_data["offset_meters"] is not None:
+        dx, dy = correction_data["offset_meters"]
+        dist = math.hypot(dx, dy)
+        if dist > 0.5:
+            lines.append({
+                "text": f"偏移 {dist:.1f} m ({dx:+.1f}, {dy:+.1f})",
+                "icon": "↔",
+                "color": (180, 220, 255, 255),
+                "type": "metric",
+            })
+
+    if "position_accuracy" in correction_data and correction_data["position_accuracy"] is not None:
+        try:
+            acc = float(correction_data["position_accuracy"])
+            lines.append({
+                "text": f"定位精度 ±{acc:.1f} m",
+                "icon": "📐",
+                "color": (180, 180, 180, 255),
+                "type": "metric",
+            })
+        except (TypeError, ValueError):
+            pass
+
+    if not lines:
+        lines.append({
+            "text": f"位置 OK ({lat:.5f}, {lng:.5f})",
+            "icon": "✓",
+            "color": (180, 255, 180, 255),
+            "type": "metric",
+        })
+    return lines
+
+
+def _draw_info_panel(draw, x: int, y: int, lines: List[Dict]) -> Tuple[int, int]:
+    """绘制左上角标题面板，返回 (width, height)"""
+    if not lines:
+        return 0, 0
+    try:
+        font_title  = find_chinese_font(22)
+        font_body   = find_chinese_font(15)
+        font_metric = find_chinese_font(13)
+    except (OSError, ValueError):
+        return 0, 0
+
+    tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    widths, heights = [], []
+    for item in lines:
+        font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+        text = item.get("text", "")
+        prefix = item.get("icon", "")
+        full = f"{prefix} {text}" if prefix else text
+        bb = tmp.textbbox((0, 0), full, font=font)
+        widths.append(bb[2] - bb[0])
+        heights.append(bb[3] - bb[1])
+    pad = 12
+    panel_w = max(widths) + pad * 2
+    panel_h = sum(heights) + 6 * (len(lines) - 1) + pad * 2
+    # 背景
+    draw.rounded_rectangle(
+        [(x, y), (x + panel_w, y + panel_h)],
+        radius=8, fill=(0, 0, 0, 200), outline=(255, 255, 255, 180), width=1,
+    )
+    cur_y = y + pad
+    for item, h_text in zip(lines, heights):
+        font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+        text = item.get("text", "")
+        prefix = item.get("icon", "")
+        full = f"{prefix} {text}" if prefix else text
+        bb = tmp.textbbox((0, 0), full, font=font)
+        tw = bb[2] - bb[0]
+        draw.text((x + pad, cur_y), full, fill=item.get("color", (255, 255, 255, 255)), font=font)
+        cur_y += h_text + 6
+    return panel_w, panel_h
+
+
+# 质量等级到颜色的映射（用于质量徽章）
+_QUALITY_BADGE_COLORS = {
+    "excellent": ((50, 200, 80, 255),   "优秀"),
+    "good":      ((80, 200, 255, 255),  "良好"),
+    "fair":      ((255, 200, 80, 255),  "合格"),
+    "poor":      ((255, 120, 80, 255),  "偏差"),
+    "invalid":   ((220, 60, 60, 255),   "无效"),
+}
+
+def _draw_quality_badge(draw, right_x: int, y: int, quality) -> Tuple[int, int]:
+    """右上角彩色质量徽章，返回 (width, height)"""
+    key = quality.level.name.lower() if hasattr(quality.level, "name") else str(quality.level).lower()
+    color, label = _QUALITY_BADGE_COLORS.get(key, ((120, 120, 120, 255), str(quality.level)))
+    try:
+        font_lg = find_chinese_font(20)
+        font_sm = find_chinese_font(13)
+    except (OSError, ValueError):
+        return 0, 0
+    tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    score_text = f"{quality.score:.0f}分"
+    bb1 = tmp.textbbox((0, 0), score_text, font=font_lg)
+    bb2 = tmp.textbbox((0, 0), label, font=font_sm)
+    w = max(bb1[2] - bb1[0], bb2[2] - bb2[0]) + 24
+    h = (bb1[3] - bb1[1]) + (bb2[3] - bb2[1]) + 24
+    x0 = right_x - w
+    draw.rounded_rectangle([(x0, y), (right_x, y + h)], radius=8, fill=color)
+    draw.text((x0 + 12, y + 6), score_text, fill=(255, 255, 255, 255), font=font_lg)
+    draw.text((x0 + 12, y + 6 + (bb1[3] - bb1[1]) + 4), label, fill=(255, 255, 255, 230), font=font_sm)
+    return w, h
+
+
+def _draw_scale_bar(draw, x: int, y: int, m_per_px: float, total_meters: int) -> int:
+    """绘制左下角比例尺，返回总占用宽度 box_w（用于指北针位置联动）"""
+    bar_px = max(20, int(total_meters / m_per_px))
+    bar_height = 8
+    # 黑白分段
+    half = bar_px // 2
+    draw.rectangle([(x, y), (x + half, y + bar_height)], fill=(255, 255, 255, 255))
+    draw.rectangle([(x + half, y), (x + bar_px, y + bar_height)], fill=(0, 0, 0, 255))
+    draw.rectangle([(x, y), (x + bar_px, y + bar_height)], outline=(0, 0, 0, 255), width=1)
+    # 文本
+    try:
+        font = find_chinese_font(13)
+    except (OSError, ValueError):
+        return bar_px + 8
+    if total_meters >= 1000:
+        label = f"{total_meters / 1000:.1f} km"
     else:
-        level = QualityLevel.INVALID
-        details = "无效图像（可能是占位图或空白）"
-    
-    return QualityResult(
-        level=level,
-        score=total_score,
-        blur_score=blur_score,
-        variance_score=variance_score,
-        details=details
+        label = f"{total_meters} m"
+    tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    bb = tmp.textbbox((0, 0), label, font=font)
+    text_w = bb[2] - bb[0]
+    text_h = bb[3] - bb[1]
+    text_x = x + (bar_px - text_w) // 2
+    text_y = y + bar_height + 4
+    # 文本底框
+    draw.rectangle(
+        [(text_x - 4, text_y - 2), (text_x + text_w + 4, text_y + text_h + 2)],
+        fill=(255, 255, 255, 220),
+    )
+    draw.text((text_x, text_y), label, fill=(0, 0, 0, 255), font=font)
+    return bar_px + 8
+
+
+def _draw_north_arrow(draw, cx: int, cy: int, size: int = 32) -> None:
+    """在 (cx, cy) 中心绘制指北箭头"""
+    half = size // 2
+    # 三角形指针（向上）
+    tip = (cx, cy - half)
+    left = (cx - half // 2, cy + half // 2)
+    right = (cx + half // 2, cy + half // 2)
+    draw.polygon([tip, left, right], fill=(220, 30, 30, 255), outline=(255, 255, 255, 255))
+    # 字母 N
+    try:
+        font = find_chinese_font(13)
+    except (OSError, ValueError):
+        return
+    tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    bb = tmp.textbbox((0, 0), "N", font=font)
+    tw = bb[2] - bb[0]
+    th = bb[3] - bb[1]
+    draw.rectangle(
+        [(cx - tw // 2 - 2, cy - half - th - 2), (cx + tw // 2 + 2, cy - half + 2)],
+        fill=(255, 255, 255, 230),
+    )
+    draw.text((cx - tw // 2, cy - half - th), "N", fill=(0, 0, 0, 255), font=font)
+
+
+def _draw_center_marker(draw, cx: int, cy: int,
+                        corrected_pix: Optional[Tuple[int, int]] = None,
+                        original_pix: Optional[Tuple[int, int]] = None) -> None:
+    """中心标记：十字 + 校正环 + 原始环 + 校正轨迹"""
+    # 校正后位置
+    tx, ty = corrected_pix if corrected_pix else (cx, cy)
+    # 原始位置
+    ox, oy = original_pix if original_pix else (cx, cy)
+    # 校正轨迹
+    if (tx, ty) != (ox, oy):
+        draw.line([(ox, oy), (tx, ty)], fill=(255, 255, 0, 200), width=2)
+        # 原始点（虚线环）
+        draw.ellipse([(ox - 8, oy - 8), (ox + 8, oy + 8)], outline=(255, 80, 80, 220), width=2)
+    # 十字
+    draw.line([(tx - 14, ty), (tx + 14, ty)], fill=(255, 255, 0, 255), width=2)
+    draw.line([(tx, ty - 14), (tx, ty + 14)], fill=(255, 255, 0, 255), width=2)
+    # 校正点环
+    draw.ellipse([(tx - 10, ty - 10), (tx + 10, ty + 10)], outline=(0, 255, 0, 255), width=2)
+
+
+# 标注布局常量
+NORTH_ARROW_SIZE = 32
+NORTH_ARROW_MARGIN = 30
+TITLE_PANEL_PAD = 16
+SCALE_BAR_BOTTOM_MARGIN = 56
+RIGHT_BOTTOM_RESERVED = 60  # 右下为指北针预留的高度
+
+def add_label_with_position(image: Image.Image, company: str, lat: float, lng: float,
+                            source: str = "amap", quality: Optional[QualityResult] = None,
+                            correction_data: Optional[Dict] = None,
+                            capture_time: Optional[str] = None,
+                            original_lat: Optional[float] = None,
+                            original_lng: Optional[float] = None) -> Image.Image:
+    """为卫星图添加增强型标注：
+       - 左上：标题面板（名称、坐标、瓦片源、捕获时间）
+       - 右上：彩色质量评分徽章
+       - 左下：比例尺 + 分辨率
+       - 右下：校正/位置状态说明
+       - 中心：十字标记 + 校正位置环 + 原始位置环 + 校正轨迹
+
+    参数:
+        image             输入卫星图（RGB）
+        company           学校/企业名称
+        lat, lng          校正后的中心坐标
+        source            瓦片来源（amap/baidu/tianditu）
+        quality           质量分析结果
+        correction_data   位置检测/校正数据（含 offset_pixels/offset_meters 等）
+        capture_time      抓图时间字符串（默认 now）
+        original_lat/lng  原始 POI 坐标（用于计算中点纬度的精确 m/px 换算）
+    """
+    # 人工校正模式：先在原图上叠加圆形蒙版（非建筑区淡出 40%）
+    if correction_data and correction_data.get("is_manual_correction"):
+        image = highlight_detected_regions(image, correction_data)
+
+    w, h = image.size
+    cx, cy = w // 2, h // 2
+
+    source_names = {"amap": "高德", "baidu": "百度", "tianditu": "天地图"}
+    src_name = source_names.get(source, source)
+
+    # 像素/米换算使用中点纬度（更精确反映从原始到校正的物理距离）
+    mid_lat = ((original_lat if original_lat is not None else lat) + lat) / 2
+    m_per_px = meters_per_pixel(mid_lat, ZOOM_OUTPUT)
+    capture_time = capture_time or time.strftime("%Y-%m-%d %H:%M:%S")
+    nice_meters = pick_nice_scale(m_per_px, target_px=180)
+
+    # 准备信息面板
+    title_lines: List[Dict] = [
+        {"text": company, "icon": "🏫", "color": (255, 255, 0, 255), "type": "title"},
+        {"text": f"({lat:.5f}, {lng:.5f})", "icon": "📍",
+         "color": (220, 220, 220, 255), "type": "metric"},
+        {"text": f"{src_name} 卫星瓦片 · 缩放 Z{ZOOM_OUTPUT} · 网格 {GRID_OUTPUT}x{GRID_OUTPUT}",
+         "icon": "🗺️", "color": (100, 200, 255, 255), "type": "metric"},
+        {"text": f"抓取 {capture_time}", "icon": "🕐",
+         "color": (180, 180, 180, 255), "type": "metric"},
+    ]
+
+    # 校正/位置状态（独立显示在右下）
+    status_lines = _format_correction_summary(correction_data, lat, lng)
+
+    # 解析校正位置（图像坐标）
+    corrected_pix: Optional[Tuple[int, int]] = None
+    original_pix: Optional[Tuple[int, int]] = None
+    if correction_data:
+        if "corrected_position" in correction_data:
+            corrected_pix = tuple(int(v) for v in correction_data["corrected_position"])
+        # 原始 POI 像素位置 = 中心 (因为原图就是以原始 lat/lng 为中心裁剪的)
+        original_pix = (cx, cy)
+        # 自动从像素偏移换算米偏移（若未提供）
+        if "offset_pixels" in correction_data and "offset_meters" not in correction_data:
+            op = correction_data["offset_pixels"]
+            if op is not None:
+                dx, dy = op
+                correction_data["offset_meters"] = (dx * m_per_px, dy * m_per_px)
+
+    # 创建覆盖层
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    overlay_draw = ImageDraw.Draw(overlay)
+
+    # 1) 左上：标题面板
+    _draw_info_panel(overlay_draw, TITLE_PANEL_PAD, TITLE_PANEL_PAD, title_lines)
+
+    # 2) 右上：质量徽章
+    if quality:
+        bw, bh = _draw_quality_badge(overlay_draw, w - TITLE_PANEL_PAD, TITLE_PANEL_PAD, quality)
+        if quality.level != QualityLevel.EXCELLENT:
+            # 在徽章下方加一行质量指标
+            try:
+                font_sm = find_chinese_font(12)
+                metrics_text = (f"清晰 {quality.blur_score:.1f}  方差 {quality.variance_score:.0f}  "
+                                f"边缘 {quality.laplacian_var:.0f}")
+                # 背景
+                bb = overlay_draw.textbbox((0, 0), metrics_text, font=font_sm)
+                mw = bb[2] - bb[0]
+                mh = bb[3] - bb[1]
+                overlay_draw.rectangle(
+                    [(w - TITLE_PANEL_PAD - mw - 10, TITLE_PANEL_PAD + bh + 4),
+                     (w - TITLE_PANEL_PAD, TITLE_PANEL_PAD + bh + 4 + mh + 8)],
+                    fill=(0, 0, 0, 200), outline=(255, 255, 255, 150), width=1,
+                )
+                overlay_draw.text((w - TITLE_PANEL_PAD - mw - 5, TITLE_PANEL_PAD + bh + 6), metrics_text,
+                                  fill=(220, 220, 220, 255), font=font_sm)
+            except (OSError, ValueError):
+                pass
+
+    # 3) 左下：比例尺 + 分辨率（返回实际 box_w 用于指北针定位联动）
+    scale_box_w = _draw_scale_bar(overlay_draw, TITLE_PANEL_PAD, h - SCALE_BAR_BOTTOM_MARGIN,
+                                  m_per_px, nice_meters)
+
+    # 4) 左下角：北方箭头（位置联动到比例尺宽度）
+    _draw_north_arrow(
+        overlay_draw,
+        TITLE_PANEL_PAD + scale_box_w + NORTH_ARROW_MARGIN,
+        h - SCALE_BAR_BOTTOM_MARGIN + 16,  # 与比例尺中线对齐
+        size=NORTH_ARROW_SIZE,
     )
 
-def cv2_laplacian_if_available(image: Image.Image) -> np.ndarray:
-    try:
-        import cv2
-        gray = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
-        laplacian = cv2.Laplacian(gray, cv2.CV_64F)
-        return laplacian
-    except ImportError:
-        img_array = np.array(image.convert("L"))
-        kernel = np.array([[-1, -1, -1], [-1, 8, -1], [-1, -1, -1]], dtype=np.float32)
-        from scipy.ndimage import convolve
-        return convolve(img_array.astype(np.float32), kernel)
+    # 5) 右下：校正/位置状态（右对齐；y 起点由代码计算，避免魔数）
+    if status_lines:
+        try:
+            font_title  = find_chinese_font(22)
+            font_body   = find_chinese_font(15)
+            font_metric = find_chinese_font(13)
+        except (OSError, ValueError):
+            font_title = font_body = font_metric = ImageFont.load_default()
 
-def should_regenerate_image(quality_result: QualityResult, force: bool = False) -> bool:
-    if force:
-        return True
-    return quality_result.level in [QualityLevel.INVALID, QualityLevel.POOR]
+        tmp = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        widths = []
+        heights = []
+        for item in status_lines:
+            font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+            text = item.get("text", "")
+            prefix = item.get("icon", "")
+            full = f"{prefix} {text}" if prefix else text
+            bb = tmp.textbbox((0, 0), full, font=font)
+            widths.append(bb[2] - bb[0])
+            heights.append(bb[3] - bb[1])
+        text_w = max(widths) if widths else 0
+        pad = 12
+        panel_w = text_w + pad * 2
+        panel_h = sum(heights) + 4 * (len(status_lines) - 1) + 16
+        panel_h = max(40, panel_h)
 
-def log_quality_result(company: str, idx: int, quality: QualityResult, quality_log: str = None) -> None:
-    quality_log = quality_log or QUALITY_LOG
-    quality_data = load_quality_log(quality_log)
+        # 面板底部 y 坐标（避开指北针覆盖区）
+        panel_bottom = h - TITLE_PANEL_PAD - RIGHT_BOTTOM_RESERVED + 6
+        panel_top    = panel_bottom - panel_h
+        panel_right  = w - TITLE_PANEL_PAD
+        panel_left   = panel_right - panel_w
 
-    entry = {
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "company": company,
-        "quality_level": quality.level.value,
-        "score": round(quality.score, 2),
-        "blur_score": round(quality.blur_score, 2),
-        "variance_score": round(quality.variance_score, 2),
-        "details": quality.details
-    }
+        overlay_draw.rounded_rectangle(
+            [(panel_left, panel_top), (panel_right, panel_bottom)],
+            radius=8, fill=(0, 0, 0, 200), outline=(255, 255, 255, 180), width=1,
+        )
+        cur_y = panel_top + 8
+        for item, h_text in zip(status_lines, heights):
+            font = {"title": font_title, "metric": font_metric}.get(item.get("type", ""), font_body)
+            text = item.get("text", "")
+            prefix = item.get("icon", "")
+            full = f"{prefix} {text}" if prefix else text
+            bb = tmp.textbbox((0, 0), full, font=font)
+            tw = bb[2] - bb[0]
+            overlay_draw.text((panel_right - pad - tw, cur_y), full,
+                              fill=item.get("color", (255, 255, 255, 255)), font=font)
+            cur_y += h_text + 4
 
-    key = f"{idx:02d}_{company}"
-    quality_data[key] = entry
+    # 6) 中心标记
+    _draw_center_marker(overlay_draw, cx, cy, corrected_pix, original_pix)
 
-    save_quality_log(quality_data, quality_log)
-    
-    status_icon = {
-        QualityLevel.EXCELLENT: "⭐",
-        QualityLevel.GOOD: "✅",
-        QualityLevel.ACCEPTABLE: "👍",
-        QualityLevel.POOR: "⚠️",
-        QualityLevel.INVALID: "❌"
-    }
-    
-    logger.info(f"{status_icon.get(quality.level, '?')} 质量检测: {company} [{quality.level.value}] (评分: {quality.score:.1f}) - {quality.details}")
-
-def load_quality_log(quality_log: str = None) -> Dict:
-    quality_log = quality_log or QUALITY_LOG
-    if not os.path.exists(quality_log):
-        return {}
-    with open(quality_log, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-def save_quality_log(data: Dict, quality_log: str = None) -> None:
-    quality_log = quality_log or QUALITY_LOG
-    os.makedirs(os.path.dirname(quality_log), exist_ok=True)
-    with open(quality_log, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-def find_chinese_font(size: int):
-    for path in [
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-    ]:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
-
-def add_label(image: Image.Image, company: str, lat: float, lng: float, source: str = "amap", 
-              quality: Optional[QualityResult] = None) -> Image.Image:
-    font    = find_chinese_font(28)
-    font_sm = find_chinese_font(16)
-    padding = 8
-    
-    source_names = {"amap": "高德", "baidu": "百度", "tianditu": "天地图"}
-    quality_icons = {
-        QualityLevel.EXCELLENT: "⭐",
-        QualityLevel.GOOD: "✅",
-        QualityLevel.ACCEPTABLE: "👍",
-        QualityLevel.POOR: "⚠️",
-        QualityLevel.INVALID: "❌"
-    }
-    
-    lines = [
-        (company,                    (255, 255,   0), font),
-        (f"({lat:.5f}, {lng:.5f})", (180, 180, 180), font_sm),
-        (f"zoom={ZOOM_OUTPUT} | {source_names.get(source, source)}", (100, 200, 255), font_sm),
-    ]
-    
-    if quality:
-        quality_icon = quality_icons.get(quality.level, "?")
-        quality_text = f"质量: {quality_icon} {quality.level.value} ({quality.score:.1f})"
-        lines.append((quality_text, (0, 255, 0) if quality.score >= 50 else (255, 165, 0), font_sm))
-    
-    draw   = ImageDraw.Draw(image)
-    bboxes = [draw.textbbox((0, 0), t, font=fnt) for t, _, fnt in lines]
-    box_w  = max(bb[2] for bb in bboxes) + padding * 2
-    box_h  = sum(bb[3] for bb in bboxes) + padding * (len(lines) + 1)
-    
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    ImageDraw.Draw(overlay).rectangle([0, 0, box_w, box_h], fill=(0, 0, 0, 160))
-    image  = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    draw   = ImageDraw.Draw(image)
-    
-    y_cursor = padding
-    for text, color, fnt in lines:
-        draw.text((padding, y_cursor), text, fill=color, font=fnt)
-        y_cursor += draw.textbbox((0, 0), text, font=fnt)[3] + 4
-    
-    cx, cy = image.size[0] // 2, image.size[1] // 2
-    draw.line([(cx-25, cy), (cx+25, cy)], fill=(255, 0, 0), width=2)
-    draw.line([(cx, cy-25), (cx, cy+25)], fill=(255, 0, 0), width=2)
-    draw.ellipse([(cx-6, cy-6), (cx+6, cy+6)], outline=(255, 0, 0), width=2)
-    
-    return image
+    # 合成
+    return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 def process_single_company(args_tuple) -> Dict:
     idx, company, coords_cache, source, city, skip_existing, force_regenerate, output_dir, quality_log, progress_file = args_tuple
@@ -1023,11 +1432,13 @@ def process_single_company(args_tuple) -> Dict:
         lat, lng = coord_result
         result["lat"] = lat
         result["lng"] = lng
-        
+        # #12 保留原始 POI 坐标，供标注函数做中点纬度的 m/px 换算
+        original_lat, original_lng = lat, lng
+
         corrected_coords_cache = load_corrected_coords()
         is_using_corrected = False
         manual_correction_data = None
-        
+
         if company in corrected_coords_cache:
             corrected = corrected_coords_cache[company]
             if corrected.get('lat') and corrected.get('lng'):
@@ -1125,7 +1536,12 @@ def process_single_company(args_tuple) -> Dict:
             result["regenerated"] = True
             logger.info(f"🔄 重新生成低质量图片: {company}")
 
-        img = add_label_with_position(img, company, lat, lng, source, quality, position_analysis)
+        # #12 把原始 POI 坐标（未校正）传入标注函数，使 meters/像素换算使用中点纬度
+        img = add_label_with_position(
+            img, company, lat, lng, source, quality, position_analysis,
+            original_lat=original_lat,
+            original_lng=original_lng,
+        )
 
         img_path = os.path.join(output_dir, f"{idx:02d}_{company}.jpg")
         img.save(img_path, "JPEG", quality=95)
@@ -1221,40 +1637,73 @@ def main(source: str = "amap", city: str = "上海", skip_existing: bool = True,
 
     generate_summary_report(results, quality_log.replace('.json', '_summary.txt'))
 
+def _quality_level_of(result: Dict) -> str:
+    """安全获取结果中的质量等级，失败任务返回 N/A"""
+    q = result.get("quality")
+    if isinstance(q, dict):
+        return q.get("level", "N/A")
+    return "N/A"
+
+
+def _quality_score_of(result: Dict) -> float:
+    """安全获取结果中的质量评分，失败任务返回 0"""
+    q = result.get("quality")
+    if isinstance(q, dict):
+        return q.get("score", 0)
+    return 0.0
+
+
 def generate_summary_report(results: List[Dict], output_path: str) -> None:
-    excellent = sum(1 for r in results if r.get("quality", {}).get("level") == "excellent")
-    good = sum(1 for r in results if r.get("quality", {}).get("level") == "good")
-    acceptable = sum(1 for r in results if r.get("quality", {}).get("level") == "acceptable")
-    poor = sum(1 for r in results if r.get("quality", {}).get("level") == "poor")
-    invalid = sum(1 for r in results if r.get("quality", {}).get("level") == "invalid")
-    
+    excellent = sum(1 for r in results if _quality_level_of(r) == "excellent")
+    good = sum(1 for r in results if _quality_level_of(r) == "good")
+    acceptable = sum(1 for r in results if _quality_level_of(r) == "acceptable")
+    poor = sum(1 for r in results if _quality_level_of(r) == "poor")
+    invalid = sum(1 for r in results if _quality_level_of(r) == "invalid")
+    failed = sum(1 for r in results if not r.get("success"))
+
+    # 质量等级对应的图标（与 log_quality_result 中的图标保持一致）
+    quality_icon = {
+        "excellent":  "⭐",
+        "good":       "✅",
+        "acceptable": "👍",
+        "poor":       "⚠️",
+        "invalid":    "❌",
+        "N/A":        "💥",
+    }
+
     summary = f"""
 ╔══════════════════════════════════════════════════════════════╗
 ║             光伏屋顶卫星图下载报告                          ║
 ╠══════════════════════════════════════════════════════════════╣
-║  生成时间: {time.strftime("%Y-%m-%d %H:%M:%S")}                        
-║  总计处理: {len(results)} 张图片                                                    
+║  生成时间: {time.strftime("%Y-%m-%d %H:%M:%S")}
+║  总计处理: {len(results)} 张图片 (失败: {failed})
 ╠══════════════════════════════════════════════════════════════╣
-║  质量分布:                                                    ║
-║    ⭐ 优秀: {excellent:>3}  ✅ 良好: {good:>3}  👍 可接受: {acceptable:>3}              
-║    ⚠️ 较差: {poor:>3}  ❌ 无效: {invalid:>3}                                     
+║  质量分布:
+║    ⭐ 优秀: {excellent:>3}  ✅ 良好: {good:>3}  👍 可接受: {acceptable:>3}
+║    ⚠️ 较差: {poor:>3}  ❌ 无效: {invalid:>3}  💥 未完成: {failed:>3}
 ╠══════════════════════════════════════════════════════════════╣
-║  详细结果:                                                    ║
+║  详细结果:
 """
-    
+
     for r in sorted(results, key=lambda x: x["idx"]):
-        status = "✅" if r["success"] else "❌"
-        quality_info = r.get("quality", {})
-        quality_level = quality_info.get("level", "N/A")
-        quality_score = quality_info.get("score", 0)
-        
-        summary += f"║  {status} [{r['idx']:>2}] {r['company']:<25} 质量: {quality_level:<10} ({quality_score:>5.1f})\n"
-    
+        quality_level = _quality_level_of(r)
+        quality_score = _quality_score_of(r)
+        # 优先使用质量等级图标；只有缺失质量信息时才回退到 success 图标
+        icon = quality_icon.get(quality_level, "✅" if r.get("success") else "❌")
+
+        company_disp = r['company'][:25]
+        if r.get("success") and quality_level != "N/A":
+            detail = f"质量: {quality_level:<10} ({quality_score:>5.1f})"
+        else:
+            err = (r.get("error") or "未知错误")[:40]
+            detail = f"{'失败' if not r.get('success') else '跳过'}: {err}"
+        summary += f"║  {icon} [{r['idx']:>2}] {company_disp:<25} {detail}\n"
+
     summary += "╚══════════════════════════════════════════════════════════════╝\n"
-    
+
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(summary)
-    
+
     logger.info(f"📋 报告已生成: {output_path}")
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@ def get_api_keys() -> Dict[str, str]:
     keys = {
         "AMAP_KEY": os.environ.get("AMAP_API_KEY"),
         "BAIDU_KEY": os.environ.get("BAIDU_API_KEY"),
-        "TIANDITU_KEY": os.environ.get("TIANDITU_API_KEY"),
+        "TIANDITU_KEY": os.environ.get("TIANDITU_API_KEY") or os.environ.get("OPENCLAWTXL_API_KEY"),
     }
     
     missing = [k for k, v in keys.items() if not v]
